@@ -70,9 +70,17 @@ The two fields cannot both be configured. Credentials are read from files instea
 
 `retry_count` controls automatic retries after an SFTP upload fails. `0` disables retries, a positive value sets the number of additional attempts, and a negative value retries indefinitely until the upload succeeds or the plugin is unloaded. Retries are five seconds apart.
 
-Uploads resume from the existing remote file size after a reconnect. Local ZIP files are kept when an upload is interrupted; the plugin automatically retries top-level ZIP files when it starts, and they can also be retried with `!!btn upload`.
+Uploads resume from the existing remote file size after a reconnect. The plugin checks the remote file size after uploading and deletes the local ZIP only when the sizes match.
 
 An empty `interval` disables automatic backups. Use values such as `1s`, `30s`, `1h`, or `1d`; reload the plugin after editing the configuration.
+
+### Temporary files and upload recovery
+
+Use a dedicated `temp` directory outside all worlds being backed up. On startup and when you run `!!btn upload`, the plugin uploads all regular ZIP files at the top level of this directory, skipping symbolic links.
+
+- Each backup stores world copies and the `.zip.part` file in its own working directory. The plugin removes the directory even if copying or compression fails. After a crash, the next plugin load removes only working directories with a valid plugin marker whose file lock it can acquire.
+- If an upload or local deletion fails, the complete ZIP stays in `temp`. After the next successful backup upload, the plugin retries earlier ZIPs with its timestamp naming format, such as `2026-01-01_01-02-03.zip`.
+- Older versions left unmarked world directories and `.zip.part` files at the top level. The plugin leaves these untouched. Verify that they are disposable copies before removing them manually.
 
 ## Commands
 

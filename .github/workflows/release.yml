@@ -20,7 +20,7 @@ jobs:
         id: package
         run: |
           set -euo pipefail
-          archive=$(python3 package_plugin.py)
+          archive=$(python3 scripts/package_plugin.py)
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
       - name: Upload release asset

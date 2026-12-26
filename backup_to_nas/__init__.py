@@ -8,16 +8,18 @@ from mcdreforged.api.all import (
     Text,
     new_thread,
 )
+from contextlib import contextmanager
 from threading import Event, Lock, Thread, current_thread
 import time
 import zipfile
 import os
 import posixpath
 import re
-from typing import List, Dict
+from typing import List
 import shutil
 import paramiko
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 TRANSLATION_PREFIX = 'backup_to_nas.'
@@ -120,6 +122,10 @@ auto_backup_stop = None
 auto_backup_thread = None
 SAVE_TIMEOUT = 120
 RETRY_DELAY = 5
+BACKUP_NAME = re.compile(r'\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?\.zip')
+WORK_PREFIX = '.backup_to_nas-'
+WORK_MARKER = '.owner'
+WORK_SIGNATURE = b'backup_to_nas workspace v1\n'
 
 
 def parse_interval(value: str) -> float:
@@ -144,17 +150,6 @@ def stop_auto_backup():
     auto_backup_thread = None
 
 
-def wait_for_active_task(timeout: float = 30) -> bool:
-    deadline = time.monotonic() + timeout
-    while True:
-        if creating_backup.acquire(blocking=False):
-            creating_backup.release()
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.1)
-
-
 def start_auto_backup(server: PluginServerInterface):
     global auto_backup_stop, auto_backup_thread
     stop_auto_backup()
@@ -177,32 +172,29 @@ def start_auto_backup(server: PluginServerInterface):
     auto_backup_thread.start()
 
 
-def start_pending_upload_recovery(server: PluginServerInterface, previous_module=None):
-    try:
-        temp_dir = Path(config.temp)
-        has_pending = temp_dir.is_dir() and any(
-            path.is_file() and not path.is_symlink() and path.suffix.lower() == '.zip'
-            for path in temp_dir.iterdir()
-        )
-    except OSError:
-        return
-    if not has_pending or plugin_unloaded:
-        return
+@new_thread('Backup-To-Nas-Recovery')
+def start_pending_upload_recovery(server: PluginServerInterface):
+    # 重载时旧任务可能还没有生成 ZIP，必须等它结束后再扫描。
+    with creating_backup:
+        if plugin_unloaded:
+            return
+        try:
+            temp_dir = Path(config.temp)
+            if not temp_dir.is_dir():
+                return
+            _cleanup_interrupted_backups(temp_dir, server.logger)
+            archives = _archives(temp_dir)
+            if archives:
+                _upload_archives(server.get_plugin_command_source(), archives)
+        except Exception:
+            server.logger.exception(tr('temp_read_failed'))
 
-    def recover():
-        if previous_module is not None:
-            wait = getattr(previous_module, 'wait_for_active_task', None)
-            if wait is not None:
-                wait()
-        if not plugin_unloaded:
-            upload_temp(server.get_plugin_command_source())
-
-    Thread(target=recover, name='Backup-To-Nas-Recovery', daemon=True).start()
 
 def on_load(server: PluginServerInterface, prev_module):
-    global config, plugin_server, plugin_unloaded
+    global config, plugin_server, plugin_unloaded, creating_backup
     if prev_module is not None:
         getattr(prev_module, 'stop_auto_backup', lambda: None)()
+        creating_backup = getattr(prev_module, 'creating_backup', creating_backup)
     plugin_server = server
     plugin_unloaded = False
     config = server.load_config_simple(
@@ -248,7 +240,7 @@ def on_load(server: PluginServerInterface, prev_module):
     builder.arg('interval', Text)
 
     builder.register(server)
-    start_pending_upload_recovery(server, prev_module)
+    start_pending_upload_recovery(server)
     start_auto_backup(server)
 
 def help(callback: CommandSource):
@@ -269,9 +261,6 @@ def info_message(source: CommandSource, msg: str, broadcast=False):
         else:
             source.reply(text)
 
-def touch_temp_folder():
-    if not os.path.isdir(config.temp):
-        os.makedirs(config.temp)
 
 def add_file(zipf, path, arcpath):
     for dir_path, dir_names, file_names in os.walk(path):
@@ -333,12 +322,12 @@ def upload_file_resumable(sftp, local_path: str, remote_path: str, total: int):
             remote_file.seek(offset)
         transferred = offset
         _set_upload_status(phase='uploading', transferred=transferred, total=total)
-        while True:
+        while transferred < total:
             if plugin_unloaded:
                 raise LocalizedError('upload_unloaded')
             chunk = local_file.read(1024 * 1024)
             if not chunk:
-                break
+                raise OSError('Unexpected end of local archive')
             remote_file.write(chunk)
             transferred += len(chunk)
             _set_upload_status(transferred=transferred, total=total)
@@ -393,12 +382,12 @@ def upload_sftp(local_path: str):
         with client.open_sftp() as sftp:
             ensure_remote_dir(sftp, sftp_config.remote_dir)
             remote_path = sftp_config.remote_dir.rstrip('/') + '/' + os.path.basename(local_path)
-            upload_file_resumable(sftp, local_path, remote_path, os.path.getsize(local_path))
-            if plugin_unloaded:
-                raise LocalizedError('upload_unloaded')
+            total = os.path.getsize(local_path)
+            upload_file_resumable(sftp, local_path, remote_path, total)
+            if sftp.stat(remote_path).st_size != total:
+                raise OSError('Remote archive size mismatch')
         _set_upload_status(
-            phase='completed', transferred=os.path.getsize(local_path),
-            total=os.path.getsize(local_path), error='',
+            phase='completed', transferred=total, total=total, error='',
         )
     except Exception as error:
         _set_upload_status(phase='failed', error=error if isinstance(error, LocalizedError) else str(error))
@@ -466,6 +455,47 @@ def sftp_status(source: CommandSource):
     else:
         source.reply(tr('status_failed', source, error=status['error'] or tr('unknown_error', source)))
 
+
+def _archives(temp_dir):
+    return sorted(
+        path for path in temp_dir.iterdir()
+        if path.suffix.lower() == '.zip' and not path.is_symlink() and path.is_file()
+    )
+
+
+def _upload_and_remove(source, archive):
+    upload_sftp_with_retry(str(archive))
+    try:
+        archive.unlink()
+    except OSError as error:
+        source.get_server().logger.warning(
+            'Uploaded archive could not be removed: %s: %s', archive, error
+        )
+
+
+def _upload_archives(source, archives):
+    succeeded = failed = 0
+    for archive in archives:
+        if plugin_unloaded:
+            info_message(source, tr('upload_unloaded', source))
+            return
+        info_message(source, tr('upload_start', source, file=archive.name))
+        try:
+            _upload_and_remove(source, archive)
+        except Exception as error:
+            failed += 1
+            _set_upload_status(
+                phase='failed', file=archive.name, transferred=0,
+                total=0, error=error if isinstance(error, LocalizedError) else str(error),
+            )
+            source.get_server().logger.exception(tr('upload_failed_log', file=archive.name))
+            info_message(source, tr('upload_failed', source, file=archive.name, error=error))
+        else:
+            succeeded += 1
+            info_message(source, tr('upload_completed', source, file=archive.name))
+    info_message(source, tr('upload_summary', source, succeeded=succeeded, failed=failed))
+
+
 @new_thread('Backup-To-Nas-Upload')
 def upload_temp(source: CommandSource):
     if not creating_backup.acquire(blocking=False):
@@ -476,44 +506,11 @@ def upload_temp(source: CommandSource):
         if not temp_dir.is_dir():
             info_message(source, tr('temp_missing', source))
             return
-        # 备份生成在临时目录顶层，不上传世界副本中的文件。
-        archives = sorted(
-            path for path in temp_dir.iterdir()
-            if path.is_file() and not path.is_symlink() and path.suffix.lower() == '.zip'
-        )
+        archives = _archives(temp_dir)
         if not archives:
             info_message(source, tr('no_archives', source))
             return
-
-        succeeded = failed = 0
-        for archive in archives:
-            if plugin_unloaded:
-                info_message(source, tr('upload_unloaded', source))
-                return
-            info_message(source, tr('upload_start', source, file=archive.name))
-            try:
-                upload_sftp_with_retry(str(archive))
-            except Exception as error:
-                failed += 1
-                _set_upload_status(
-                    phase='failed', file=archive.name, transferred=0,
-                    total=0, error=error if isinstance(error, LocalizedError) else str(error),
-                )
-                source.get_server().logger.exception(tr('upload_failed_log', file=archive.name))
-                info_message(source, tr('upload_failed', source, file=archive.name, error=error))
-            else:
-                if plugin_unloaded:
-                    info_message(source, tr('upload_unloaded', source))
-                    return
-                try:
-                    archive.unlink()
-                except OSError as error:
-                    source.get_server().logger.warning(
-                        'Uploaded archive could not be removed: %s: %s', archive, error
-                    )
-                succeeded += 1
-                info_message(source, tr('upload_completed', source, file=archive.name))
-        info_message(source, tr('upload_summary', source, succeeded=succeeded, failed=failed))
+        _upload_archives(source, archives)
     except Exception as error:
         source.get_server().logger.exception(tr('temp_read_failed'))
         info_message(source, tr('upload_task_failed', source, error=error))
@@ -521,87 +518,130 @@ def upload_temp(source: CommandSource):
         creating_backup.release()
 
 
+def _lock_workspace(marker):
+    # 多个实例共用临时目录时，只能回收已经释放文件锁的副本。
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(marker.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(marker.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (ImportError, OSError):
+        return False
+    return True
+
+
+@contextmanager
+def _workspace(temp_dir):
+    with TemporaryDirectory(dir=temp_dir, prefix=WORK_PREFIX) as work_dir:
+        with (Path(work_dir) / WORK_MARKER).open('xb') as marker:
+            if _lock_workspace(marker):
+                marker.write(WORK_SIGNATURE)
+                marker.flush()
+            yield work_dir
+
+
+def _cleanup_interrupted_backups(temp_dir, logger):
+    for path in temp_dir.glob(WORK_PREFIX + '*'):
+        marker = path / WORK_MARKER
+        if path.is_symlink() or not path.is_dir() or marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            with marker.open('r+b') as handle:
+                if not _lock_workspace(handle) or handle.read(len(WORK_SIGNATURE) + 1) != WORK_SIGNATURE:
+                    continue
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            logger.warning('Could not remove interrupted backup: %s: %s', path, error)
+
+
+def _copy_worlds(server, work_dir):
+    copies = []
+    ignore = shutil.ignore_patterns('session.lock') if config.ignore_session_lock else None
+    if config.turn_off_auto_save:
+        server.execute('save-off')
+    try:
+        game_saved.clear()
+        server.execute('save-all flush')
+        deadline = time.monotonic() + SAVE_TIMEOUT
+        while not game_saved.wait(0.2):
+            if plugin_unloaded:
+                return
+            if time.monotonic() >= deadline:
+                raise LocalizedError('save_timeout', seconds=SAVE_TIMEOUT)
+
+        for index, world in enumerate(config.world_names):
+            if plugin_unloaded:
+                return
+            # 仅用序号定位副本，配置中的世界路径不会决定清理范围。
+            target = os.path.join(work_dir, str(index))
+            shutil.copytree(os.path.join(config.server_path, world), target, ignore=ignore)
+            copies.append((target, world))
+        return copies
+    finally:
+        if config.turn_off_auto_save:
+            server.execute('save-on')
+
+
+def _create_archive(source, temp_dir):
+    temp_dir.mkdir(exist_ok=True, parents=True)
+    with _workspace(temp_dir) as work_dir:
+        copies = _copy_worlds(source.get_server(), work_dir)
+        if plugin_unloaded:
+            return
+
+        timestamp = time.strftime('%Y-%m-%d_%H-%M-%S')
+        archive = temp_dir / f'{timestamp}.zip'
+        counter = 0
+        while os.path.lexists(archive):
+            counter += 1
+            archive = temp_dir / f'{timestamp}_{counter}.zip'
+
+        info_message(source, tr('compress_start', source, file=archive.name), broadcast=True)
+        partial = Path(work_dir) / (archive.name + '.part')
+        with zipfile.ZipFile(partial, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for path, world in copies:
+                add_file(zipf, path, world)
+        # 只有完整且已关闭的 ZIP 才能出现在待上传目录顶层。
+        os.replace(partial, archive)
+        return archive
+
+
 @new_thread('Backup-To-Nas')
 def make_backup(source: CommandSource):
-    global creating_backup
-    acquired = creating_backup.acquire(blocking=False)
-    auto_save_on = True
-    if not acquired:
+    if not creating_backup.acquire(blocking=False):
         info_message(source, tr('busy', source))
         return
     try:
         info_message(source, tr('backup_start', source), broadcast=True)
         start_time = time.time()
-        # save world
-        if config.turn_off_auto_save:
-            source.get_server().execute('save-off')
-            auto_save_on = False
-        game_saved.clear()
-        source.get_server().execute('save-all flush')
-        deadline = time.monotonic() + SAVE_TIMEOUT
-        while not game_saved.wait(0.2):
-            if plugin_unloaded:
-                info_message(source, tr('backup_unloaded', source), broadcast=True)
-                return
-            if time.monotonic() >= deadline:
-                raise LocalizedError('save_timeout', seconds=SAVE_TIMEOUT)
-
-        # copy worlds
-        def filter_ignore(path, files):
-            return [file for file in files if file == 'session.lock' and config.ignore_session_lock]
-        touch_temp_folder()
-        for world in config.world_names:
-            target_path = os.path.join(config.temp, world)
-            if os.path.isdir(target_path):
-                shutil.rmtree(target_path)
-            shutil.copytree(os.path.join(config.server_path, world), target_path, ignore=filter_ignore)
-        if not auto_save_on:
-            source.get_server().execute('save-on')
-            auto_save_on = True
-
-        # find file name
-        file_name_raw = os.path.join(config.temp, time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime()))
-        zip_file_name = file_name_raw
-        counter = 0
-        while os.path.isfile(zip_file_name + '.zip'):
-            counter += 1
-            zip_file_name = '{}_{}'.format(file_name_raw, counter)
-        zip_file_name += '.zip'
-        zip_part_name = zip_file_name + '.part'
-
-        # zipping worlds
-        info_message(source, tr('compress_start', source, file=os.path.basename(zip_file_name)), broadcast=True)
-        zipf = zipfile.ZipFile(zip_part_name, 'w', zipfile.ZIP_DEFLATED)
-        for world in config.world_names:
-            add_file(zipf, os.path.join(config.temp, world), world)
-        zipf.close()
-        os.replace(zip_part_name, zip_file_name)
-
-        # cleaning worlds
-        for world in config.world_names:
-            shutil.rmtree(os.path.join(config.temp, world))
-
-        info_message(source, tr('compress_completed', source, seconds=round(time.time() - start_time, 1)), broadcast=True)
-        info_message(source, tr('sftp_start', source), broadcast=True)
-        upload_sftp_with_retry(zip_file_name)
+        temp_dir = Path(config.temp)
+        archive = _create_archive(source, temp_dir)
         if plugin_unloaded:
             info_message(source, tr('backup_unloaded', source), broadcast=True)
             return
-        try:
-            os.remove(zip_file_name)
-        except OSError as error:
-            source.get_server().logger.warning(
-                'Uploaded archive could not be removed: %s: %s', zip_file_name, error
-            )
+
+        info_message(source, tr('compress_completed', source, seconds=round(time.time() - start_time, 1)), broadcast=True)
+        info_message(source, tr('sftp_start', source), broadcast=True)
+        _upload_and_remove(source, archive)
         info_message(source, tr('sftp_completed', source, directory=config.sftp.remote_dir), broadcast=True)
+
+        # NAS 恢复后补传以前的备份，不重复处理刚上传但未能删除的文件。
+        if not plugin_unloaded:
+            pending = [
+                path for path in _archives(temp_dir)
+                if path != archive and BACKUP_NAME.fullmatch(path.name)
+            ]
+            if pending:
+                _upload_archives(source, pending)
     except Exception as e:
         info_message(source, tr('backup_failed', source, error=e), broadcast=True)
         source.get_server().logger.exception(tr('backup_failed_log'))
     finally:
         creating_backup.release()
-        if config.turn_off_auto_save and not auto_save_on:
-            source.get_server().execute('save-on')
-
 
 
 def set_interval(callback: CommandSource, context: dict):
